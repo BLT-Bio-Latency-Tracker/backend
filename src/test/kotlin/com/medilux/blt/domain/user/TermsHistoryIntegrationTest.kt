@@ -1,5 +1,7 @@
 package com.medilux.blt.domain.user
 
+import com.medilux.blt.domain.auth.security.AppleTokenCipher
+import com.medilux.blt.domain.auth.security.AppleTokenClient
 import com.medilux.blt.domain.user.entity.AuthType
 import com.medilux.blt.domain.user.entity.ConsentLog
 import com.medilux.blt.domain.user.entity.ConsentType
@@ -11,7 +13,9 @@ import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.autoconfigure.jdbc.AutoConfigureTestDatabase
 import org.springframework.boot.test.autoconfigure.orm.jpa.DataJpaTest
 import org.springframework.boot.test.autoconfigure.orm.jpa.TestEntityManager
+import org.springframework.boot.test.context.TestConfiguration
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection
+import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Import
 import org.testcontainers.containers.PostgreSQLContainer
 import org.testcontainers.junit.jupiter.Container
@@ -22,7 +26,7 @@ import java.time.temporal.ChronoUnit
 @Testcontainers
 @DataJpaTest(properties = ["spring.jpa.hibernate.ddl-auto=create"])
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
-@Import(UserService::class)
+@Import(UserService::class, AppleTokenCipher::class, TermsHistoryIntegrationTest.NoopAppleTokenClientConfig::class)
 class TermsHistoryIntegrationTest {
     @Autowired
     lateinit var entityManager: TestEntityManager
@@ -85,6 +89,16 @@ class TermsHistoryIntegrationTest {
         entityManager.clear()
 
         assertThat(userService.getTermsHistory(user.id)).isEmpty()
+    }
+
+    @TestConfiguration
+    class NoopAppleTokenClientConfig {
+        @Bean
+        fun appleTokenClient(): AppleTokenClient = object : AppleTokenClient {
+            override fun exchangeRefreshToken(authorizationCode: String): String? = null
+
+            override fun revokeRefreshToken(refreshToken: String): Boolean = false
+        }
     }
 
     companion object {

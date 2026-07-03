@@ -3,6 +3,7 @@ package com.medilux.blt.domain.roi
 import com.medilux.blt.domain.roi.dto.EvaluationCreateRequest
 import com.medilux.blt.domain.roi.dto.HealthKitDataRequest
 import com.medilux.blt.domain.roi.dto.PvtRequest
+import com.medilux.blt.domain.roi.dto.SleepStageSegmentRequest
 import com.medilux.blt.domain.roi.entity.CalculationScenario
 import com.medilux.blt.domain.roi.repository.BrainRoiScoreRepository
 import com.medilux.blt.domain.roi.repository.RecommendationRepository
@@ -11,6 +12,7 @@ import com.medilux.blt.domain.roi.service.EvaluationService
 import com.medilux.blt.domain.roi.service.PvtScoreCalculator
 import com.medilux.blt.domain.roi.service.RuleBasedRecommendationProvider
 import com.medilux.blt.domain.roi.service.SleepScoreCalculator
+import com.medilux.blt.domain.sleep.entity.SleepStage
 import com.medilux.blt.domain.sleep.repository.SleepRecordRepository
 import com.medilux.blt.domain.user.entity.AuthType
 import com.medilux.blt.domain.user.entity.User
@@ -264,6 +266,140 @@ class EvaluationServiceIntegrationTest {
 
         val week = evaluationService.stats(user.id, "week", null, null)
         assertThat(week.measuredDays).isEqualTo(1) // 20일 전 측정은 최근 7일 범위 밖
+    }
+
+    @Test
+    fun `delete soft-deletes score, session, recommendations and excludes from all reads`() {
+        val user = persistUser()
+        val created = evaluationService.submit(user.id, request())
+        val id = created.evaluationId
+
+        evaluationService.delete(user.id, id)
+        entityManager.flush()
+        entityManager.clear()
+
+        // 상세 조회는 404, 오늘/목록/통계·추천에서 자동 제외(@SQLRestriction)
+        assertThatThrownBy { evaluationService.getDetail(user.id, id) }.isInstanceOf(BltException::class.java)
+        assertThat(evaluationService.getToday(user.id)).isNull()
+        assertThat(evaluationService.list(user.id, null, null, null, 10).items).isEmpty()
+        assertThat(evaluationService.stats(user.id, "month", null, null).measuredDays).isEqualTo(0)
+        assertThat(recommendationRepository.findByRoiScoreIdOrderByIdAsc(id)).isEmpty()
+    }
+
+    @Test
+    fun `delete rejects non-owned evaluation and is not repeatable`() {
+        val user = persistUser()
+        val other = persistUser("other-hash")
+        val created = evaluationService.submit(user.id, request())
+
+        // 타 유저는 삭제 불가(404)
+        assertThatThrownBy { evaluationService.delete(other.id, created.evaluationId) }
+            .isInstanceOf(BltException::class.java)
+
+        // 정상 삭제 후 재삭제는 404(이미 제외됨)
+        evaluationService.delete(user.id, created.evaluationId)
+        entityManager.flush()
+        entityManager.clear()
+        assertThatThrownBy { evaluationService.delete(user.id, created.evaluationId) }
+            .isInstanceOf(BltException::class.java)
+    }
+
+    @Test
+    fun `delete keeps shared sleep record and sibling same-day evaluation`() {
+        val user = persistUser()
+        val today = LocalDate.now()
+        val first = evaluationService.submit(user.id, request())
+        val second = evaluationService.submit(user.id, request(evaluatedAt = Instant.now().plusSeconds(1)))
+
+        evaluationService.delete(user.id, first.evaluationId)
+        entityManager.flush()
+        entityManager.clear()
+
+        // 같은 날 다른 평가는 보존, 하루 공유 SleepRecord도 보존
+        assertThat(evaluationService.getDetail(user.id, second.evaluationId).evaluation.evaluationId)
+            .isEqualTo(second.evaluationId)
+        assertThat(sleepRecordRepository.findFirstByUserIdAndSleepDateOrderByIdDesc(user.id, today)).isNotNull
+    }
+
+    @Test
+    fun `submit persists sleep stage segments and detail returns them (jsonb round-trip)`() {
+        val user = persistUser()
+        val stages = listOf(
+            SleepStageSegmentRequest(SleepStage.REM, Instant.parse("2026-05-30T02:13:00Z"), Instant.parse("2026-05-30T02:41:00Z")),
+            SleepStageSegmentRequest(SleepStage.DEEP, Instant.parse("2026-05-30T02:41:00Z"), Instant.parse("2026-05-30T03:10:00Z")),
+        )
+
+        val created = evaluationService.submit(user.id, request(healthKitData = healthKit().copy(stages = stages)))
+        entityManager.flush()
+        entityManager.clear()
+
+        val detail = evaluationService.getDetail(user.id, created.evaluationId)
+        assertThat(detail.sleep).isNotNull
+        assertThat(detail.sleep!!.stages).hasSize(2)
+        assertThat(detail.sleep!!.stages.first().stage).isEqualTo(SleepStage.REM)
+        assertThat(detail.sleep!!.stages.first().startAt).isEqualTo(Instant.parse("2026-05-30T02:13:00Z"))
+        assertThat(detail.sleep!!.stages.last().endAt).isEqualTo(Instant.parse("2026-05-30T03:10:00Z"))
+    }
+
+    @Test
+    fun `re-measuring same day overwrites sleep stage segments`() {
+        val user = persistUser()
+        val firstStages = listOf(
+            SleepStageSegmentRequest(SleepStage.CORE, Instant.parse("2026-05-30T00:00:00Z"), Instant.parse("2026-05-30T01:00:00Z")),
+        )
+        val secondStages = listOf(
+            SleepStageSegmentRequest(SleepStage.DEEP, Instant.parse("2026-05-30T01:00:00Z"), Instant.parse("2026-05-30T02:00:00Z")),
+            SleepStageSegmentRequest(SleepStage.REM, Instant.parse("2026-05-30T02:00:00Z"), Instant.parse("2026-05-30T02:30:00Z")),
+        )
+
+        evaluationService.submit(user.id, request(healthKitData = healthKit().copy(stages = firstStages)))
+        val second = evaluationService.submit(
+            user.id,
+            request(evaluatedAt = Instant.now().plusSeconds(1), healthKitData = healthKit().copy(stages = secondStages)),
+        )
+        entityManager.flush()
+        entityManager.clear()
+
+        val detail = evaluationService.getDetail(user.id, second.evaluationId)
+        assertThat(detail.sleep!!.stages).hasSize(2)
+        assertThat(detail.sleep!!.stages.first().stage).isEqualTo(SleepStage.DEEP)
+    }
+
+    @Test
+    fun `submit rejects a reversed or zero-length sleep stage segment`() {
+        val user = persistUser()
+        val reversed = listOf(
+            SleepStageSegmentRequest(SleepStage.REM, Instant.parse("2026-05-30T03:00:00Z"), Instant.parse("2026-05-30T02:00:00Z")),
+        )
+        assertThatThrownBy {
+            evaluationService.submit(user.id, request(healthKitData = healthKit().copy(stages = reversed)))
+        }.isInstanceOf(BltException::class.java)
+    }
+
+    @Test
+    fun `detail returns stage segments sorted by startAt regardless of input order`() {
+        val user = persistUser()
+        val unordered = listOf(
+            SleepStageSegmentRequest(SleepStage.REM, Instant.parse("2026-05-30T02:30:00Z"), Instant.parse("2026-05-30T03:00:00Z")),
+            SleepStageSegmentRequest(SleepStage.DEEP, Instant.parse("2026-05-30T01:00:00Z"), Instant.parse("2026-05-30T02:00:00Z")),
+        )
+        val created = evaluationService.submit(user.id, request(healthKitData = healthKit().copy(stages = unordered)))
+        entityManager.flush()
+        entityManager.clear()
+
+        val stages = evaluationService.getDetail(user.id, created.evaluationId).sleep!!.stages
+        assertThat(stages.map { it.startAt }).containsExactly(
+            Instant.parse("2026-05-30T01:00:00Z"),
+            Instant.parse("2026-05-30T02:30:00Z"),
+        )
+    }
+
+    @Test
+    fun `submit without stages returns empty stage list`() {
+        val user = persistUser()
+        val created = evaluationService.submit(user.id, request())
+        val detail = evaluationService.getDetail(user.id, created.evaluationId)
+        assertThat(detail.sleep!!.stages).isEmpty()
     }
 
     companion object {
