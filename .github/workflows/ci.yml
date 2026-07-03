@@ -1,9 +1,9 @@
 name: CI
 
-# PR 검증: ktlint + 테스트(Testcontainers Postgres) + bootJar 빌드.
+# PR 검증: ktlint + 테스트(Testcontainers Postgres) + bootJar 빌드
 on:
   pull_request:
-    branches: [main]
+    branches: [main, develop]
   workflow_dispatch:
 
 concurrency:
