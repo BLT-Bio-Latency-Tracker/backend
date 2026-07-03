@@ -366,6 +366,35 @@ class EvaluationServiceIntegrationTest {
     }
 
     @Test
+    fun `submit rejects a reversed or zero-length sleep stage segment`() {
+        val user = persistUser()
+        val reversed = listOf(
+            SleepStageSegmentRequest(SleepStage.REM, Instant.parse("2026-05-30T03:00:00Z"), Instant.parse("2026-05-30T02:00:00Z")),
+        )
+        assertThatThrownBy {
+            evaluationService.submit(user.id, request(healthKitData = healthKit().copy(stages = reversed)))
+        }.isInstanceOf(BltException::class.java)
+    }
+
+    @Test
+    fun `detail returns stage segments sorted by startAt regardless of input order`() {
+        val user = persistUser()
+        val unordered = listOf(
+            SleepStageSegmentRequest(SleepStage.REM, Instant.parse("2026-05-30T02:30:00Z"), Instant.parse("2026-05-30T03:00:00Z")),
+            SleepStageSegmentRequest(SleepStage.DEEP, Instant.parse("2026-05-30T01:00:00Z"), Instant.parse("2026-05-30T02:00:00Z")),
+        )
+        val created = evaluationService.submit(user.id, request(healthKitData = healthKit().copy(stages = unordered)))
+        entityManager.flush()
+        entityManager.clear()
+
+        val stages = evaluationService.getDetail(user.id, created.evaluationId).sleep!!.stages
+        assertThat(stages.map { it.startAt }).containsExactly(
+            Instant.parse("2026-05-30T01:00:00Z"),
+            Instant.parse("2026-05-30T02:30:00Z"),
+        )
+    }
+
+    @Test
     fun `submit without stages returns empty stage list`() {
         val user = persistUser()
         val created = evaluationService.submit(user.id, request())

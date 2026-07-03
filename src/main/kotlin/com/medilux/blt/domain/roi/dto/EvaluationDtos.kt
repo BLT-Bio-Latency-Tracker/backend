@@ -228,7 +228,7 @@ data class SleepDetail(
                 remRatioPercent = ratio(s.remMinutes),
                 lightRatioPercent = ratio(s.coreMinutes),
                 dataCompleteness = s.dataCompleteness,
-                stages = s.stages.orEmpty().map(SleepStageSegmentResponse::from),
+                stages = s.stages.orEmpty().sortedBy { it.startAt }.map(SleepStageSegmentResponse::from),
             )
         }
     }

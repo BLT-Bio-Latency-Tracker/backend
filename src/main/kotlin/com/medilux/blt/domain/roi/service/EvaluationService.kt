@@ -247,6 +247,9 @@ class EvaluationService(
         if (minutes.any { it < 0 }) {
             throw BltException(ErrorCode.INVALID_SLEEP_DATA)
         }
+        if (hk.stages?.any { !it.startAt.isBefore(it.endAt) } == true) {
+            throw BltException(ErrorCode.INVALID_SLEEP_DATA)
+        }
     }
 
     /** 그날 SleepRecord 재사용/갱신/생성. PVT_ONLY는 기존 기록 재사용, 없으면 최소 레코드 생성. */
